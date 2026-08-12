@@ -201,6 +201,11 @@ function candidateModels(
 function resolveModelReference(input: string, ctx: CommandCtx): KeyLookup {
 	const needle = input.trim().toLowerCase();
 	if (needle === "") return { error: "Empty model reference." };
+	if (RESERVED_WORDS.has(needle)) {
+		return {
+			error: `"${needle}" is a reserved word, not a model reference.\n${USAGE}`,
+		};
+	}
 
 	const models = candidateModels(ctx);
 	const keyOf = (m: { provider: string; id: string }) =>

@@ -148,6 +148,23 @@ summary budget is `min(0.8 × reserveTokens, model.maxTokens)`:
 
 Keep `reserveTokens` safe for your *smallest* window — it remains the native backstop.
 
+## Development
+
+The extension is types-only against pi — no runtime dependency. To typecheck a fresh
+clone you need the dev/peer types installed:
+
+```sh
+npm install
+npx tsc --noEmit
+```
+
+Without `node_modules`, an editor will report unresolved `node:*` and
+`@earendil-works/pi-coding-agent` imports. That is expected; pi supplies both at load time.
+
+`package-lock.json` is intentionally not committed. The only non-dev dependency is a
+`"*"` peer on pi itself, and pinning it would make every consumer download a specific pi
+version they do not need.
+
 ## License
 
 MIT
