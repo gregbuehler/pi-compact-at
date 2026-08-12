@@ -1,0 +1,26 @@
+{
+  "name": "pi-compact-at",
+  "version": "0.1.0",
+  "description": "Per-model, percent-of-context-window compaction triggers for the Pi coding agent",
+  "keywords": ["pi-package", "pi-extension", "pi", "compaction", "context-window"],
+  "license": "MIT",
+  "author": "Greg Buehler <gregory.r.buehler@gmail.com>",
+  "homepage": "https://github.com/gregbuehler/pi-compact-at#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/gregbuehler/pi-compact-at.git"
+  },
+  "bugs": {
+    "url": "https://github.com/gregbuehler/pi-compact-at/issues"
+  },
+  "files": ["extensions", "README.md", "LICENSE"],
+  "pi": {
+    "extensions": ["./extensions/compact-at.ts"]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0"
+  }
+}
