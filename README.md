@@ -26,6 +26,7 @@ pi install npm:pi-compact-at
 /compact-at 30             Set the current model
 /compact-at haiku 60       Set another model, without switching to it
 /compact-at default 35     Set the fallback
+/compact-at resume on|off  Restart an interrupted run after compacting
 /compact-at clear [all]    Drop an override (or all of them)
 /compact-at list           Show everything
 ```
@@ -40,12 +41,29 @@ Written for you at `~/.pi/agent/compact-at.json`:
 ```json
 {
   "default": 35,
-  "models": { "anthropic/claude-haiku-4-5": 60 }
+  "models": { "anthropic/claude-haiku-4-5": 60 },
+  "resume": true
 }
 ```
 
 A per-model entry beats `PI_COMPACT_AT_PERCENT`, which beats `default`, which beats the
 built-in 35%.
+
+## Resuming after a compaction
+
+Pi's own threshold compaction runs *after* the agent loop finishes, so there is never a
+live run for it to disturb. This extension checks at the end of every turn, which is inside
+the loop — and `ctx.compact()` aborts the current run before it summarizes. Neither manual
+nor threshold compaction auto-continues, so without help the agent falls silent halfway
+through a task and you have to type "continue".
+
+So when the compacted turn was mid-loop — the model stopped to call tools and those tools
+ran — a short continuation message is injected once the summary lands, and the loop picks
+up from the summary plus the kept recent messages. Turns that were ending anyway are left
+alone.
+
+Turn it off with `/compact-at resume off` (or `"resume": false`) to get the stock
+behaviour back.
 
 ## One surprise worth knowing
 

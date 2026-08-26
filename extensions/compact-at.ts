@@ -22,10 +22,23 @@
  * ctx.ui.notify().
  *
  * CONFIG: ~/.pi/agent/compact-at.json
- *   { "default": 35, "models": { "anthropic/claude-haiku-4-5": 60 } }
+ *   { "default": 35, "models": { "anthropic/claude-haiku-4-5": 60 }, "resume": true }
  *
  * Precedence: per-model override > PI_COMPACT_AT_PERCENT > file default > built-in 35.
  * The gap guard (MIN_GAP_POINTS) is then applied on top of whatever that resolves to.
+ *
+ * WHY RESUME EXISTS
+ * -----------------
+ * `ctx.compact()` maps to pi's MANUAL compaction path, which starts with `await
+ * this.abort()`. Pi's own threshold compaction only runs after `agent_end`, so there is
+ * never a live run to kill; this extension evaluates at `turn_end`, which fires inside the
+ * tool loop. Compacting there aborts the run mid-task and pi does not auto-continue
+ * (manual and threshold compaction both have willRetry=false), so the agent goes quiet
+ * with the work half done.
+ *
+ * So when the compacted turn was mid-loop (the assistant stopped for tool calls and those
+ * tools ran), a continuation message is injected once compaction finishes, which restarts
+ * the loop from the summary plus the kept recent messages.
  */
 
 import { readFileSync, writeFileSync } from "node:fs";
@@ -36,6 +49,7 @@ import type {
 	ExtensionAPI,
 	ExtensionCommandContext,
 	ExtensionContext,
+	TurnEndEvent,
 } from "@earendil-works/pi-coding-agent";
 
 // ---------------------------------------------------------------------------
@@ -53,6 +67,19 @@ const MIN_TOKENS_FLOOR = 25_000;
 
 /** Minimum turns between automatic compactions. Guards against sawtooth thrash. */
 const COOLDOWN_TURNS = 3;
+
+/**
+ * Injected after a compaction that interrupted a tool loop, to restart it.
+ *
+ * Sent as a custom message rather than a user message: it participates in LLM context the
+ * same way, but does not masquerade as something the user typed.
+ */
+const RESUME_CONTENT =
+	"[compact-at] Context was compacted mid-task, which interrupted the run. " +
+	"Resume the in-flight work from the compaction summary and the tool output above. " +
+	"Do not redo steps that already completed, and do not ask the user whether to continue.";
+
+const RESUME_CUSTOM_TYPE = "compact-at-resume";
 
 /**
  * Minimum gap (percentage points) required between where a compaction LANDS and the
@@ -78,6 +105,11 @@ interface CompactAtConfig {
 	default?: number;
 	/** Keyed by `provider/id`, e.g. "anthropic/claude-haiku-4-5". */
 	models: Record<string, number>;
+	/**
+	 * Restart the agent loop after a compaction that interrupted it. Default true.
+	 * Set false to keep the stock behaviour: compaction stops the run, you continue by hand.
+	 */
+	resume?: boolean;
 }
 
 function clampPercent(n: number): number {
@@ -97,7 +129,11 @@ function loadConfig(): CompactAtConfig {
 		const parsed: unknown = JSON.parse(readFileSync(CONFIG_PATH, "utf8"));
 		if (typeof parsed !== "object" || parsed === null) return { models: {} };
 
-		const raw = parsed as { default?: unknown; models?: unknown };
+		const raw = parsed as {
+			default?: unknown;
+			models?: unknown;
+			resume?: unknown;
+		};
 		const models: Record<string, number> = {};
 		if (typeof raw.models === "object" && raw.models !== null) {
 			for (const [key, value] of Object.entries(raw.models)) {
@@ -110,6 +146,7 @@ function loadConfig(): CompactAtConfig {
 			default:
 				typeof raw.default === "number" ? clampPercent(raw.default) : undefined,
 			models,
+			resume: typeof raw.resume === "boolean" ? raw.resume : undefined,
 		};
 	} catch {
 		// Missing or malformed config is not an error; fall back to defaults.
@@ -154,7 +191,7 @@ function modelKey(model: ModelLike): string | undefined {
 }
 
 /** Words that cannot be used as a model name because the grammar claims them. */
-const RESERVED_WORDS = new Set(["default", "clear", "list", "all"]);
+const RESERVED_WORDS = new Set(["default", "clear", "list", "all", "resume"]);
 
 interface KeyLookup {
 	key?: string;
@@ -208,8 +245,7 @@ function resolveModelReference(input: string, ctx: CommandCtx): KeyLookup {
 	}
 
 	const models = candidateModels(ctx);
-	const keyOf = (m: { provider: string; id: string }) =>
-		`${m.provider}/${m.id}`;
+	const keyOf = (m: { provider: string; id: string }) => `${m.provider}/${m.id}`;
 
 	const exactKey = models.find((m) => keyOf(m).toLowerCase() === needle);
 	if (exactKey) return { key: keyOf(exactKey) };
@@ -324,9 +360,7 @@ function buildStatusReport(
 				: `Current:     ${fmt(usage.tokens)} (${resolvePercent(usage.tokens, window, usage.percent).toFixed(1)}%)`,
 		);
 		lines.push(`Effective:   ${target}%`);
-		lines.push(
-			`Triggers at: ${fmt(Math.floor((window * target) / 100))} tokens`,
-		);
+		lines.push(`Triggers at: ${fmt(Math.floor((window * target) / 100))} tokens`);
 		lines.push(
 			`Lands near:  ${fmt(keepRecent)} (${landPercent.toFixed(1)}%) + summary — gap ${(target - landPercent).toFixed(1)}pp`,
 		);
@@ -342,7 +376,8 @@ function buildStatusReport(
 
 	lines.push("");
 	lines.push(
-		`Floor ${fmt(MIN_TOKENS_FLOOR)} tokens · cooldown ${COOLDOWN_TURNS} turns`,
+		`Floor ${fmt(MIN_TOKENS_FLOOR)} tokens · cooldown ${COOLDOWN_TURNS} turns · ` +
+			`resume ${resumeEnabled(config) ? "on" : "off"}`,
 	);
 	lines.push("/compact-at <pct> · default <pct> · clear [all] · list");
 
@@ -393,6 +428,15 @@ interface RunState {
 	config: CompactAtConfig;
 	inFlight: boolean;
 	turnsSince: number;
+	/**
+	 * True while a compaction we started has interrupted a live tool loop, so its completion
+	 * must restart the run. Cleared by the compaction callbacks.
+	 */
+	resumeAfterCompaction: boolean;
+}
+
+function resumeEnabled(config: CompactAtConfig): boolean {
+	return config.resume !== false;
 }
 
 type CommandCtx = ExtensionCommandContext;
@@ -414,7 +458,7 @@ function parsePercent(raw: string): number | undefined {
 }
 
 const USAGE =
-	"Usage: /compact-at [<pct> | <model> <pct> | default <pct> | clear [all|<model>] | list]";
+	"Usage: /compact-at [<pct> | <model> <pct> | default <pct> | resume on|off | clear [all|<model>] | list]";
 
 /**
  * Structurally matches `AutocompleteItem` from @earendil-works/pi-tui. Declared locally so
@@ -444,6 +488,11 @@ function buildCompletions(
 			description: "Show default and all overrides",
 		},
 		{ value: "clear", label: "clear", description: "Remove an override" },
+		{
+			value: "resume",
+			label: "resume",
+			description: `Restart an interrupted run after compacting (${resumeEnabled(state.config) ? "on" : "off"})`,
+		},
 	];
 
 	for (const key of Object.keys(state.config.models).sort((a, b) =>
@@ -469,7 +518,7 @@ function handleClear(
 	reference: string | undefined,
 ): void {
 	if (reference === "all") {
-		state.config = { default: state.config.default, models: {} };
+		state.config = { ...state.config, models: {} };
 		persist(ctx, state, "Cleared all per-model overrides.");
 		return;
 	}
@@ -478,10 +527,7 @@ function handleClear(
 	if (reference !== undefined) {
 		const lookup = resolveModelReference(reference, ctx);
 		if (lookup.key === undefined) {
-			ctx.ui.notify(
-				lookup.error ?? `Could not resolve "${reference}".`,
-				"error",
-			);
+			ctx.ui.notify(lookup.error ?? `Could not resolve "${reference}".`, "error");
 			return;
 		}
 		key = lookup.key;
@@ -499,7 +545,7 @@ function handleClear(
 		return;
 	}
 	const { [key]: _removed, ...rest } = state.config.models;
-	state.config = { default: state.config.default, models: rest };
+	state.config = { ...state.config, models: rest };
 	persist(ctx, state, `Cleared override for ${key}.`);
 }
 
@@ -574,6 +620,35 @@ function handleSetNamedModel(
 	persist(ctx, state, `Target for ${lookup.key} set to ${percent}%${note}.`);
 }
 
+function handleResume(
+	ctx: CommandCtx,
+	state: RunState,
+	raw: string | undefined,
+): void {
+	if (raw === undefined) {
+		ctx.ui.notify(
+			`Resume after compaction is ${resumeEnabled(state.config) ? "on" : "off"}.\n` +
+				"Usage: /compact-at resume on|off",
+			"info",
+		);
+		return;
+	}
+	const on = ["on", "true", "yes", "1"].includes(raw.toLowerCase());
+	const off = ["off", "false", "no", "0"].includes(raw.toLowerCase());
+	if (!on && !off) {
+		ctx.ui.notify("Usage: /compact-at resume on|off", "error");
+		return;
+	}
+	state.config = { ...state.config, resume: on };
+	persist(
+		ctx,
+		state,
+		on
+			? "Resume on: a compaction that interrupts a tool loop will restart it."
+			: "Resume off: compaction leaves the run stopped, continue by hand.",
+	);
+}
+
 function runCommand(args: string, ctx: CommandCtx, state: RunState): void {
 	const parts = args.trim().split(/\s+/).filter(Boolean);
 	const key = modelKey(ctx.model);
@@ -599,6 +674,10 @@ function runCommand(args: string, ctx: CommandCtx, state: RunState): void {
 		handleSetDefault(ctx, state, tail);
 		return;
 	}
+	if (head === "resume") {
+		handleResume(ctx, state, tail);
+		return;
+	}
 	// Two tokens and the first is not a keyword: treat it as a model reference.
 	if (tail !== undefined) {
 		handleSetNamedModel(ctx, state, head, tail);
@@ -607,8 +686,48 @@ function runCommand(args: string, ctx: CommandCtx, state: RunState): void {
 	handleSetModel(ctx, state, key, head);
 }
 
+/**
+ * Whether the run will keep going after this turn.
+ *
+ * `stopReason: "toolUse"` plus executed tool results is pi's inner-loop shape: the results
+ * are already appended and the next iteration will send them back to the LLM. Aborting
+ * there is what strands the task. "stop" (or an empty tool batch) means the run was ending
+ * on its own, and there is nothing to resume.
+ */
+function turnWillContinue(event: TurnEndEvent): boolean {
+	if (event.toolResults.length === 0) return false;
+	const message = event.message;
+	return message.role === "assistant" && message.stopReason === "toolUse";
+}
+
+/**
+ * Restart the interrupted tool loop.
+ *
+ * `triggerTurn` only starts a turn when the session is idle, which it is: compaction
+ * aborted the run before summarizing and cleared its own in-progress flag before invoking
+ * onComplete. `deliverAs: "followUp"` covers the case where something else started
+ * streaming in the meantime — then this is delivered when that run runs dry instead of
+ * cutting into it.
+ */
+function resumeRun(pi: ExtensionAPI, ctx: ExtensionContext): void {
+	pi.sendMessage(
+		{
+			customType: RESUME_CUSTOM_TYPE,
+			content: RESUME_CONTENT,
+			display: true,
+		},
+		{ triggerTurn: true, deliverAs: "followUp" },
+	);
+	if (ctx.hasUI) ctx.ui.notify("Resuming after compaction", "info");
+}
+
 /** turn_end body: compact when the active model crosses its effective target. */
-function evaluateTurn(ctx: ExtensionContext, state: RunState): void {
+function evaluateTurn(
+	pi: ExtensionAPI,
+	ctx: ExtensionContext,
+	state: RunState,
+	event: TurnEndEvent,
+): void {
 	if (state.turnsSince !== Number.POSITIVE_INFINITY) state.turnsSince += 1;
 	if (state.inFlight) return;
 
@@ -634,9 +753,19 @@ function evaluateTurn(ctx: ExtensionContext, state: RunState): void {
 	state.inFlight = true;
 	state.turnsSince = 0;
 
+	// Decided before compaction runs, because ctx.compact() aborts the run first: once the
+	// abort lands there is no way to tell an interrupted loop from one that ended normally.
+	// Queued steering/follow-up messages survive the abort but nothing delivers them on the
+	// manual compaction path, so they count as work to resume too.
+	const willResume =
+		resumeEnabled(state.config) &&
+		(turnWillContinue(event) || ctx.hasPendingMessages());
+	state.resumeAfterCompaction = willResume;
+
 	if (ctx.hasUI) {
 		ctx.ui.notify(
-			`Compacting at ${percent.toFixed(1)}% of ${fmt(usage.contextWindow)} (target ${target}%)`,
+			`Compacting at ${percent.toFixed(1)}% of ${fmt(usage.contextWindow)} (target ${target}%)` +
+				(willResume ? " — will resume" : ""),
 			"info",
 		);
 	}
@@ -644,12 +773,17 @@ function evaluateTurn(ctx: ExtensionContext, state: RunState): void {
 	ctx.compact({
 		onComplete: () => {
 			state.inFlight = false;
+			const resume = state.resumeAfterCompaction;
+			state.resumeAfterCompaction = false;
 			if (ctx.hasUI) ctx.ui.notify("Compaction completed", "info");
+			if (resume) resumeRun(pi, ctx);
 		},
 		onError: (error) => {
 			state.inFlight = false;
-			if (ctx.hasUI)
-				ctx.ui.notify(`Compaction failed: ${error.message}`, "error");
+			// A failed or cancelled compaction leaves the session as-is. Injecting a
+			// continuation then would add a turn without freeing any context.
+			state.resumeAfterCompaction = false;
+			if (ctx.hasUI) ctx.ui.notify(`Compaction failed: ${error.message}`, "error");
 		},
 	});
 }
@@ -659,10 +793,11 @@ export default function (pi: ExtensionAPI) {
 		config: loadConfig(),
 		inFlight: false,
 		turnsSince: Number.POSITIVE_INFINITY,
+		resumeAfterCompaction: false,
 	};
 
-	pi.on("turn_end", (_event, ctx) => {
-		evaluateTurn(ctx, state);
+	pi.on("turn_end", (event, ctx) => {
+		evaluateTurn(pi, ctx, state, event);
 	});
 
 	// Reset cooldown for compactions we did not initiate (manual /compact, native
@@ -679,8 +814,7 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.registerCommand("compact-at", {
-		description:
-			"Show or set the per-model percent-of-window compaction trigger",
+		description: "Show or set the per-model percent-of-window compaction trigger",
 		getArgumentCompletions: (prefix: string): Completion[] | null => {
 			// Only the first token is completable; after a space the user is typing a
 			// percent, which has nothing useful to suggest.
